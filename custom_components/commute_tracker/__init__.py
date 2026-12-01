@@ -66,7 +66,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     for provider_id, p_conf in providers_conf.items():
         if provider_id in registry.registered_provider_ids and isinstance(p_conf, dict):
-            registry.get_provider(provider_id=provider_id, **p_conf)
+            registry.configure_provider(provider_id=provider_id, **p_conf)
 
     hass.data[DOMAIN]["registry"] = registry
     coordinators: dict[str, CommuteCoordinator] = {}
@@ -115,7 +115,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     providers_conf: dict[str, Any] = merged_data.get(CONF_PROVIDERS, {})
     for provider_id, p_conf in providers_conf.items():
         if provider_id in registry.registered_provider_ids and isinstance(p_conf, dict):
-            registry.get_provider(provider_id=provider_id, **p_conf)
+            registry.configure_provider(provider_id=provider_id, **p_conf)
 
     commute_cfg = CommuteConfig.from_dict(data=merged_data)
     engine = CommuteEngine(

@@ -15,6 +15,7 @@ from custom_components.commute_tracker.const import (
     DOMAIN,
 )
 from custom_components.commute_tracker.coordinator import CommuteCoordinator
+from custom_components.commute_tracker.providers.base import TransitProviderRegistry
 
 TO_REDACT: set[str] = {
     CONF_APP_ID,
@@ -29,9 +30,12 @@ async def async_get_config_entry_diagnostics(
 ) -> dict[str, Any]:
     """Return sanitised configuration and latest coordinator state for an entry."""
     merged_config: dict[str, Any] = {**entry.data, **entry.options}
-    redacted_config = async_redact_data(merged_config, TO_REDACT)
-
     domain_data: dict[str, Any] = hass.data.get(DOMAIN, {})
+    redact_keys = set(TO_REDACT)
+    registry = domain_data.get("registry")
+    if isinstance(registry, TransitProviderRegistry):
+        redact_keys.update(registry.all_credential_fields)
+    redacted_config = async_redact_data(merged_config, redact_keys)
     coordinators: dict[str, CommuteCoordinator] = domain_data.get("coordinators", {})
     coordinator = coordinators.get(entry.entry_id) or coordinators.get(
         str(merged_config.get(CONF_COMMUTE_ID))

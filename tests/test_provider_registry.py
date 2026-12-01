@@ -14,6 +14,7 @@ from custom_components.commute_tracker.models import (
 )
 from custom_components.commute_tracker.providers.base import (
     DebouncedCache,
+    HttpAdaptorMixin,
     ProviderValidationError,
     TransitProvider,
     TransitProviderRegistry,
@@ -234,9 +235,7 @@ def test_registry_is_valid_provider_boolean_response() -> None:
 
 
 @pytest.mark.asyncio
-async def test_transit_provider_base_hooks_raise_not_implemented() -> None:
-    """Verify default implementations of hook methods raise NotImplementedError."""
-
+async def test_minimal_transit_provider_defaults_and_http_mixin_hooks() -> None:
     class MinimalProvider(TransitProvider):
         provider_id = "minimal"
         supported_modes = {TransitMode.BUS}
@@ -244,37 +243,100 @@ async def test_transit_provider_base_hooks_raise_not_implemented() -> None:
         async def async_get_telemetry(self, route: Any) -> Any:
             raise NotImplementedError
 
-    provider = MinimalProvider()
+    class AdaptorProvider(TransitProvider, HttpAdaptorMixin):
+        provider_id = "adaptor"
+        supported_modes = {TransitMode.BUS}
 
-    with pytest.raises(NotImplementedError):
-        await provider.async_fetch_line_arrivals("26", TransitMode.BUS)
+        async def async_get_telemetry(self, route: Any) -> Any:
+            raise NotImplementedError
 
+    minimal = MinimalProvider(app_id="ignored", api_key="ignored")
+    assert minimal.get_default_params() == {}
+    assert minimal.format_route_label(line="RER A", mode=TransitMode.TRAIN) == "RER A"
+    assert await minimal.async_get_corridor_stops("26", "STOP_1") == []
+    assert await minimal.async_get_corridor_lead_times("26", ["STOP_1"]) == {}
+    assert await minimal.async_resolve_stop_names(["STOP_1"]) == {}
     with pytest.raises(NotImplementedError):
-        await provider.async_fetch_stop_arrivals("490000001A")
+        await minimal.async_fetch_line_status("26", TransitMode.BUS)
 
+    adaptor = AdaptorProvider()
     with pytest.raises(NotImplementedError):
-        await provider.async_fetch_journey("ORIGIN", "DEST", TransitMode.BUS)
+        await adaptor.async_fetch_line_arrivals("26", TransitMode.BUS)
+    with pytest.raises(NotImplementedError):
+        await adaptor.async_fetch_stop_arrivals("490000001A")
+    with pytest.raises(NotImplementedError):
+        await adaptor.async_fetch_journey("ORIGIN", "DEST", TransitMode.BUS)
+    with pytest.raises(NotImplementedError):
+        await adaptor.async_fetch_route_sequence("26")
+    with pytest.raises(NotImplementedError):
+        await adaptor.async_fetch_timetable("26", "490000001A")
+    with pytest.raises(NotImplementedError):
+        adaptor.parse_route_sequences({})
+    with pytest.raises(NotImplementedError):
+        adaptor.adapt_departures([], "490000001A")
+    with pytest.raises(NotImplementedError):
+        adaptor.adapt_journey([], "ORIGIN", "DEST")
+    with pytest.raises(NotImplementedError):
+        adaptor.adapt_stop_names([])
 
-    with pytest.raises(NotImplementedError):
-        await provider.async_fetch_line_status("26", TransitMode.BUS)
 
-    with pytest.raises(NotImplementedError):
-        await provider.async_fetch_route_sequence("26")
+def test_registry_caches_by_credential_fingerprint_and_shares_cache() -> None:
+    class CredProvider(TransitProvider):
+        provider_id: ClassVar[str] = "cred_provider"
+        supported_modes: ClassVar[set[TransitMode]] = {TransitMode.BUS}
+        credential_fields: ClassVar[tuple[str, ...]] = ("api_key",)
 
-    with pytest.raises(NotImplementedError):
-        await provider.async_fetch_timetable("26", "490000001A")
+        async def async_get_telemetry(self, route: RouteConfig) -> RouteTelemetry:
+            return self.build_route_telemetry(route=route, departures=[])
 
-    with pytest.raises(NotImplementedError):
-        provider.parse_route_sequences({})
+    registry = TransitProviderRegistry()
+    registry.register(provider_cls=CredProvider)
 
-    with pytest.raises(NotImplementedError):
-        await provider.async_get_corridor_stops("26", "490000001A")
+    unauth = registry.get_provider(provider_id="cred_provider")
+    speculative = registry.get_provider(
+        provider_id="cred_provider", api_key="speculative-key"
+    )
+    assert registry.get_provider(provider_id="cred_provider") is unauth
 
-    with pytest.raises(NotImplementedError):
-        provider.adapt_departures([], "490000001A")
+    committed = registry.configure_provider(
+        provider_id="cred_provider", api_key="committed-key"
+    )
+    default_after_commit = registry.get_provider(provider_id="cred_provider")
 
-    with pytest.raises(NotImplementedError):
-        provider.adapt_journey([], "ORIGIN", "DEST")
+    assert unauth is not speculative
+    assert speculative is not committed
+    assert default_after_commit is committed
+    assert unauth._cache is speculative._cache is committed._cache
 
-    with pytest.raises(NotImplementedError):
-        provider.adapt_stop_names([])
+
+def test_registry_attach_session_and_internal_provider_filtering() -> None:
+    class PublicProvider(TransitProvider):
+        provider_id: ClassVar[str] = "public_feed"
+        supported_modes: ClassVar[set[TransitMode]] = {TransitMode.TRAIN}
+        credential_fields: ClassVar[tuple[str, ...]] = ("api_key", "token")
+
+        async def async_get_telemetry(self, route: RouteConfig) -> RouteTelemetry:
+            return self.build_route_telemetry(route=route, departures=[])
+
+    class InternalProvider(TransitProvider):
+        provider_id: ClassVar[str] = "internal_feed"
+        supported_modes: ClassVar[set[TransitMode]] = {TransitMode.BUS}
+        is_internal: ClassVar[bool] = True
+        credential_fields: ClassVar[tuple[str, ...]] = ("secret",)
+
+        async def async_get_telemetry(self, route: RouteConfig) -> RouteTelemetry:
+            return self.build_route_telemetry(route=route, departures=[])
+
+    registry = TransitProviderRegistry()
+    registry.register(provider_cls=PublicProvider)
+    registry.register(provider_cls=InternalProvider)
+
+    assert registry.consumer_provider_ids == {"public_feed"}
+    assert registry.consumer_credential_fields == ("api_key", "token")
+
+    instance = registry.get_provider(provider_id="public_feed")
+    assert instance._session is None
+
+    sentinel_session = object()
+    registry.attach_session(session=sentinel_session)
+    assert instance._session is sentinel_session

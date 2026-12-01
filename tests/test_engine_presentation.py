@@ -12,6 +12,10 @@ from custom_components.commute_tracker.models import (
     TransitMode,
     UrgencyStage,
 )
+from custom_components.commute_tracker.providers.base import (
+    TransitProvider,
+    TransitProviderRegistry,
+)
 from custom_components.commute_tracker.timeliness import (
     calculate_leave_by_time,
     calculate_milestone_times,
@@ -465,3 +469,46 @@ def test_engine_route_destination_override_precedence() -> None:
     assert train_only_state.master_rollup.active_option == "southern"
     assert train_only_state.master_rollup.destination == "Victoria"
     assert train_only_state.child_routes["bus_322"].destination == "School"
+
+
+def test_engine_preserves_non_tfl_line_code_formatting() -> None:
+    class RailProvider(TransitProvider):
+        provider_id = "ratp"
+        supported_modes = {TransitMode.TRAIN}
+
+        async def async_get_telemetry(self, route: RouteConfig) -> RouteTelemetry:
+            return self.build_route_telemetry(route=route, departures=[])
+
+    registry = TransitProviderRegistry()
+    registry.register(provider_cls=RailProvider)
+
+    route_cfg = RouteConfig(
+        route_id="rer_a",
+        mode=TransitMode.TRAIN,
+        line="RER A",
+        provider="ratp",
+        boarding_walk_seconds=120,
+        prep_seconds=60,
+        boarding_stop="CHATELET",
+    )
+    commute_cfg = CommuteConfig(commute_id="paris", routes=[route_cfg])
+    engine = CommuteEngine(config=commute_cfg, registry=registry)
+
+    dep = DeparturePrediction(
+        vehicle_id="RER1",
+        destination="La Defense",
+        seconds_to_arrival=420,
+    )
+    telemetry = RouteTelemetry(
+        route_id="rer_a",
+        line_id="RER A",
+        mode=TransitMode.TRAIN,
+        departures=[dep],
+    )
+    state = engine.evaluate_commute(
+        telemetries={"rer_a": telemetry},
+        reference_time=datetime(2026, 9, 14, 14, 0, 0),
+    )
+
+    assert state.child_routes["rer_a"].route_label == "RER A"
+    assert state.master_rollup.route_label == "RER A"

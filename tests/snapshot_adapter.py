@@ -11,7 +11,10 @@ from custom_components.commute_tracker.models import (
     RouteTelemetry,
     TransitMode,
 )
-from custom_components.commute_tracker.providers.base import TransitProvider
+from custom_components.commute_tracker.providers.base import (
+    HttpAdaptorMixin,
+    TransitProvider,
+)
 from custom_components.commute_tracker.providers.tfl import (
     TfLTransitProvider,
     clean_stop_name,
@@ -110,6 +113,9 @@ def extract_snapshot_telemetry(
             ),
             active_vehicle_id="TEMPLATE_01",
         )
+
+    if not isinstance(provider, HttpAdaptorMixin):
+        return provider.build_route_telemetry(route=route, departures=[])
 
     mode_key = route.mode.value.lower()
     mode_data = snapshot.get(mode_key, {})

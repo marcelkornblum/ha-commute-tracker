@@ -2,7 +2,6 @@
 
 from custom_components.commute_tracker.corridor import (
     calculate_corridor_progression,
-    discover_upstream_corridor,
     filter_approaching_departures,
     find_target_branch,
     select_active_departures,
@@ -212,7 +211,7 @@ def test_filter_approaching_departures_standby_fallback_excludes_reverse() -> No
 
 
 def test_calculate_corridor_progression_explicit_location() -> None:
-    """Verify calculate_corridor_progression with explicit location text."""
+    """Verify calculate_corridor_progression honours provider-resolved progress."""
     corridor = ["STOP_A", "STOP_B", "STOP_C"]
     names = {"STOP_A": "Bank", "STOP_B": "Holborn", "STOP_C": "Tottenham Court Road"}
 
@@ -228,6 +227,7 @@ def test_calculate_corridor_progression_explicit_location() -> None:
         corridor_stops=corridor,
         corridor_departures={},
         stop_names=names,
+        resolved_location_progress=("At Holborn", 1.0),
     )
     assert loc == "At Holborn"
     assert prog == 1.0
@@ -244,6 +244,7 @@ def test_calculate_corridor_progression_explicit_location() -> None:
         corridor_stops=corridor,
         corridor_departures={},
         stop_names=names,
+        resolved_location_progress=("Between Holborn and Tottenham Court Road", 1.5),
     )
     assert "Between" in loc
     assert prog == 1.5
@@ -453,7 +454,6 @@ def test_select_active_departures_empty_and_unreachable() -> None:
 
 def test_slice_upstream_corridor_empty_payload() -> None:
     """Verify empty sequence payload yields empty corridor list."""
-    assert discover_upstream_corridor is slice_upstream_corridor
     assert slice_upstream_corridor([], "490000001A") == []
 
 
