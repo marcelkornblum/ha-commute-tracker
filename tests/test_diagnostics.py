@@ -20,8 +20,13 @@ from custom_components.commute_tracker.engine import (
 from custom_components.commute_tracker.models import (
     CommuteConfig,
     RouteConfig,
+    RouteTelemetry,
     TransitMode,
     UrgencyStage,
+)
+from custom_components.commute_tracker.providers.base import (
+    TransitProvider,
+    TransitProviderRegistry,
 )
 
 
@@ -162,3 +167,45 @@ async def test_diagnostics_returns_none_state_when_coordinator_missing(
     assert payload["entry"]["entry_id"] == entry.entry_id
     assert payload["config"]["name"] == "Unloaded Commute"
     assert payload["state"] is None
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_redacts_dynamic_provider_credential_fields(
+    hass: HomeAssistant,
+) -> None:
+    class CustomAuthProvider(TransitProvider):
+        provider_id = "custom_auth"
+        supported_modes = {TransitMode.TRAIN}
+        credential_fields = ("bearer_token", "subscription_key")
+
+        async def async_get_telemetry(self, route: RouteConfig) -> RouteTelemetry:
+            return self.build_route_telemetry(route=route, departures=[])
+
+    registry = TransitProviderRegistry()
+    registry.register(provider_cls=CustomAuthProvider)
+    hass.data.setdefault(DOMAIN, {})["registry"] = registry
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Custom Auth Commute",
+        unique_id="custom_auth_commute",
+        data={
+            "id": "custom_auth_commute",
+            "name": "Custom Auth Commute",
+            "active_sensor": "binary_sensor.active",
+            "providers": {
+                "custom_auth": {
+                    "bearer_token": "super-secret-bearer",
+                    "subscription_key": "super-secret-sub",
+                }
+            },
+            "routes": [],
+        },
+        options={},
+    )
+    entry.add_to_hass(hass)
+
+    payload = await async_get_config_entry_diagnostics(hass=hass, entry=entry)
+    creds = payload["config"]["providers"]["custom_auth"]
+    assert creds["bearer_token"] == "**REDACTED**"
+    assert creds["subscription_key"] == "**REDACTED**"

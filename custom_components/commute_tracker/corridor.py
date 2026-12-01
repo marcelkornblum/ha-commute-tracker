@@ -324,36 +324,11 @@ def calculate_corridor_progression(
     seconds_per_segment: int = 250,
     stop_lead_seconds: dict[str, int] | None = None,
     bus_segment_seconds: int = DEFAULT_BUS_SEGMENT_SECONDS,
+    resolved_location_progress: tuple[str, float] | None = None,
 ) -> tuple[str, float]:
     """Synthesise natural language location and SVG fractional progression ratio."""
-    if departure.location:
-        loc = departure.location
-        if corridor_stops:
-            loc_lower = loc.lower()
-            matching_indices = [
-                idx
-                for idx, sid in enumerate(corridor_stops)
-                if _resolve_stop_name(sid, stop_names).lower() in loc_lower
-            ]
-            has_live_keyword = any(
-                kw in loc_lower
-                for kw in ("at ", "approaching", "arriving", "left ", "between")
-            )
-            is_static_target_only = (
-                len(corridor_stops) > 1
-                and matching_indices == [len(corridor_stops) - 1]
-                and departure.seconds_to_arrival > at_stop_threshold_seconds
-                and not has_live_keyword
-            )
-            if not is_static_target_only:
-                if matching_indices:
-                    max_idx = max(matching_indices)
-                    if "between" in loc_lower:
-                        return loc, max(0.0, float(max_idx) - 0.5)
-                    return loc, float(matching_indices[0])
-                return loc, 0.0
-        else:
-            return loc, 0.0
+    if resolved_location_progress is not None:
+        return resolved_location_progress
 
     vid = departure.vehicle_id
     if not corridor_stops:
@@ -552,6 +527,3 @@ def slice_upstream_corridor(
             )
         )
     return result
-
-
-discover_upstream_corridor = slice_upstream_corridor

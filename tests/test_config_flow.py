@@ -21,7 +21,10 @@ from custom_components.commute_tracker.models import (
     RouteTelemetry,
     TransitMode,
 )
-from custom_components.commute_tracker.providers.base import TransitProvider
+from custom_components.commute_tracker.providers.base import (
+    TransitProvider,
+    TransitProviderRegistry,
+)
 
 
 class MockTransitProvider(TransitProvider):
@@ -1684,3 +1687,76 @@ async def test_options_flow_route_menu_hides_edit_corridor_names_when_corridor_e
     )
     assert menu_res["step_id"] == "route_menu"
     assert "edit_corridor_names" not in menu_res["menu_options"]
+
+
+@pytest.mark.asyncio
+async def test_config_flow_minimal_provider_and_unsupported_mode_validation(
+    hass: HomeAssistant,
+) -> None:
+    class MinimalRailProvider(TransitProvider):
+        provider_id = "minimal_rail"
+        supported_modes = {TransitMode.TRAIN}
+        credential_fields = ("api_key",)
+
+        async def async_get_telemetry(self, route: Any) -> RouteTelemetry:
+            return self.build_route_telemetry(route=route, departures=[])
+
+    class FerryProvider(TransitProvider):
+        provider_id = "river_ferry"
+        supported_modes = {TransitMode.FERRY}
+
+        async def async_get_telemetry(self, route: Any) -> RouteTelemetry:
+            return self.build_route_telemetry(route=route, departures=[])
+
+    registry = TransitProviderRegistry()
+    registry.register(provider_cls=MinimalRailProvider)
+    registry.register(provider_cls=FerryProvider)
+    hass.data.setdefault(DOMAIN, {})["registry"] = registry
+
+    user_res = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    route_form = await hass.config_entries.flow.async_configure(
+        user_res["flow_id"],
+        user_input={
+            "overview": {
+                "name": "Rail Commute",
+                "active_sensor": "binary_sensor.commute_active",
+            }
+        },
+    )
+    assert route_form["step_id"] == "route"
+
+    bad_mode_res = await hass.config_entries.flow.async_configure(
+        route_form["flow_id"],
+        user_input={
+            "service_details": {
+                "provider": "minimal_rail",
+                "mode": "ferry",
+                "line": "ICE 504",
+            },
+            "boarding_walk": {
+                "boarding_stop": "HBF",
+                "boarding_walk_seconds": {"minutes": 5},
+            },
+        },
+    )
+    assert bad_mode_res["step_id"] == "route"
+    assert bad_mode_res["errors"] == {"mode": "unsupported_mode"}
+
+    ok_res = await hass.config_entries.flow.async_configure(
+        bad_mode_res["flow_id"],
+        user_input={
+            "service_details": {
+                "provider": "minimal_rail",
+                "mode": "train",
+                "line": "ICE 504",
+                "api_key": "secret-token",
+            },
+            "boarding_walk": {
+                "boarding_stop": "HBF",
+                "boarding_walk_seconds": {"minutes": 5},
+            },
+        },
+    )
+    assert ok_res["step_id"] == "routes"

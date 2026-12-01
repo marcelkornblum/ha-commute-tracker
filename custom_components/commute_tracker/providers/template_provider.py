@@ -29,6 +29,7 @@ integration's normalised domain models. To implement a new provider:
 
 from typing import Any, ClassVar
 
+from custom_components.commute_tracker.corridor import slice_upstream_corridor
 from custom_components.commute_tracker.models import (
     CorridorStop,
     DeparturePrediction,
@@ -39,15 +40,17 @@ from custom_components.commute_tracker.models import (
 )
 from custom_components.commute_tracker.providers.base import (
     UNKNOWN_LINE_STATUS,
+    HttpAdaptorMixin,
     TransitProvider,
 )
 
 
-class TemplateTransitProvider(TransitProvider):
+class TemplateTransitProvider(TransitProvider, HttpAdaptorMixin):
     """Reference transit provider illustrating Adaptor pattern and hooks."""
 
     provider_id: ClassVar[str] = "template"
     base_url: ClassVar[str] = "https://api.example-transit.org/v1"
+    is_internal: ClassVar[bool] = True
     supported_modes: ClassVar[set[TransitMode]] = {
         TransitMode.BUS,
         TransitMode.TRAIN,
@@ -119,8 +122,9 @@ class TemplateTransitProvider(TransitProvider):
     def adapt_departures(
         self,
         raw_payload: Any,
-        target_stop: str,
+        target_stop: str | None = None,
         line_id: str | None = None,
+        **kwargs: Any,
     ) -> list[DeparturePrediction]:
         """Adapt raw arrival predictions into sorted DeparturePredictions.
 
@@ -279,10 +283,10 @@ class TemplateTransitProvider(TransitProvider):
         if isinstance(sequence_payload, dict):
             if "stations" in sequence_payload:
                 raw_sequences = [sequence_payload]
-            elif "stopPointSequences" in sequence_payload:
+            elif "branches" in sequence_payload:
                 raw_sequences = [
                     s
-                    for s in sequence_payload.get("stopPointSequences", [])
+                    for s in sequence_payload.get("branches", [])
                     if isinstance(s, dict)
                 ]
         elif isinstance(sequence_payload, list):
@@ -290,7 +294,7 @@ class TemplateTransitProvider(TransitProvider):
 
         branches: list[list[CorridorStop]] = []
         for seq in raw_sequences:
-            raw_stops = seq.get("stations") or seq.get("stopPoint") or []
+            raw_stops = seq.get("stations") or []
             if not isinstance(raw_stops, list):
                 continue
             branch: list[CorridorStop] = []
@@ -321,10 +325,6 @@ class TemplateTransitProvider(TransitProvider):
         alighting_stop: str | None = None,
     ) -> list[CorridorStop]:
         """Discover and order upstream corridor stops leading to boarding stop."""
-        from custom_components.commute_tracker.corridor import (
-            slice_upstream_corridor,
-        )
-
         try:
             seq_data = await self.async_fetch_route_sequence(
                 line_id=line_id, direction=direction

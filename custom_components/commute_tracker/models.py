@@ -155,6 +155,7 @@ class RouteTelemetry:
     stop_lead_seconds: dict[str, int] = field(default_factory=dict)
     active_vehicle_id: str | None = None
     line_status: LineStatus | None = None
+    route_label: str | None = None
 
     @property
     def lead_departure(self) -> DeparturePrediction | None:

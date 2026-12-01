@@ -721,7 +721,7 @@ export class CommuteTrackerCard extends LitElement {
     const lineDetail =
       a.line_status_detail ||
       "No operational disruptions or delays reported. Regular service operating across the corridor.";
-    const provider = a.provider ? a.provider.toUpperCase() : "TfL";
+    const provider = a.provider ? a.provider.toUpperCase() : "Transit";
     const loc = a.corridor_location || "Awaiting Service";
     const leaveBy = a.leave_by_time || "--:--";
     const exp = a.expected_time || a.expected_boarding_time || "--:--";

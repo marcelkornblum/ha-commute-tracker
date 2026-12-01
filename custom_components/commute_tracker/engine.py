@@ -30,7 +30,6 @@ from custom_components.commute_tracker.models import (
     RollupStrategy,
     RouteConfig,
     RouteTelemetry,
-    TransitMode,
     UrgencyStage,
 )
 from custom_components.commute_tracker.providers.base import (
@@ -131,6 +130,7 @@ class CandidateRoute:
     leave_by_time: str = ""
     next_summary: str = "None scheduled"
     pill_badge: PillBadge | None = None
+    route_label: str = ""
     prepare_threshold_seconds: int = DEFAULT_PREPARE_THRESHOLD_SECONDS
     amber_threshold_seconds: int = DEFAULT_AMBER_THRESHOLD_SECONDS
 
@@ -175,11 +175,7 @@ class CommuteEngine:
 
         if registry is not None:
             self._registry = registry
-            if (
-                session is not None
-                and getattr(self._registry, "_session", None) is None
-            ):
-                self._registry._session = session
+            self._registry.attach_session(session=session)
         else:
             self._registry = TransitProviderRegistry(session=session)
             self._registry.discover_providers()
@@ -189,6 +185,40 @@ class CommuteEngine:
         }
         self._cached_thresholds: dict[str, ResolvedThresholds] = {}
         self._last_helper_overrides: dict[str, Any] | None = None
+
+    def _resolve_route_label(
+        self,
+        route_cfg: RouteConfig,
+        telemetry: RouteTelemetry | None,
+    ) -> str:
+        """Resolve display route label via telemetry or provider formatting hook."""
+        if telemetry is not None and telemetry.route_label:
+            return telemetry.route_label
+        if route_cfg.provider in self._registry.registered_provider_ids:
+            provider = self._registry.get_provider(provider_id=route_cfg.provider)
+            return provider.format_route_label(
+                line=route_cfg.line,
+                mode=route_cfg.mode,
+            )
+        return route_cfg.line
+
+    def _resolve_location_progress(
+        self,
+        route_cfg: RouteConfig,
+        departure: DeparturePrediction,
+        stop_names: dict[str, str],
+    ) -> tuple[str, float] | None:
+        """Delegate free-text location parsing to the route's transit provider."""
+        if not departure.location:
+            return None
+        if route_cfg.provider not in self._registry.registered_provider_ids:
+            return None
+        provider = self._registry.get_provider(provider_id=route_cfg.provider)
+        return provider.parse_location_progress(
+            departure=departure,
+            corridor_stops=route_cfg.corridor_stops,
+            stop_names=stop_names,
+        )
 
     def _get_resolved_thresholds(
         self,
@@ -258,11 +288,10 @@ class CommuteEngine:
             )
 
             telemetry = telemetries.get(route_id)
-
-            if route_cfg.mode == TransitMode.BUS:
-                route_label = route_cfg.line
-            else:
-                route_label = route_cfg.line.title()
+            route_label = self._resolve_route_label(
+                route_cfg=route_cfg,
+                telemetry=telemetry,
+            )
 
             telemetry_stop_names = telemetry.stop_names if telemetry is not None else {}
             merged_stop_names = {
@@ -347,6 +376,12 @@ class CommuteEngine:
                 **(route_cfg.corridor_stop_lead_seconds or {}),
             }
 
+            resolved_location_progress = self._resolve_location_progress(
+                route_cfg=route_cfg,
+                departure=active_dep,
+                stop_names=merged_stop_names,
+            )
+
             corridor_loc, progress = calculate_corridor_progression(
                 departure=active_dep,
                 corridor_stops=route_cfg.corridor_stops,
@@ -354,6 +389,7 @@ class CommuteEngine:
                 stop_names=merged_stop_names,
                 boarding_stop=route_cfg.boarding_stop,
                 stop_lead_seconds=merged_lead_seconds or None,
+                resolved_location_progress=resolved_location_progress,
             )
 
             transit_dur = (
@@ -479,6 +515,7 @@ class CommuteEngine:
                         leave_by_time=leave_by,
                         next_summary=next_summary,
                         pill_badge=pill_badge,
+                        route_label=route_label,
                         prepare_threshold_seconds=thresholds.prepare_threshold_seconds,
                         amber_threshold_seconds=thresholds.amber_threshold_seconds,
                     )
@@ -648,11 +685,10 @@ class CommuteEngine:
             )
 
         winning_route = winner.route_config
-
-        if winning_route.mode == TransitMode.BUS:
-            label = winning_route.line
-        else:
-            label = winning_route.line.title()
+        label = winner.route_label or self._resolve_route_label(
+            route_cfg=winning_route,
+            telemetry=winner.telemetry,
+        )
 
         return MasterRollupState(
             active_option=winner.route_id,

@@ -81,7 +81,7 @@ https://github.com/marcelkornblum/ha-commute-tracker/blob/main/blueprints/automa
 
 ## Configuration & Documentation
 
-Configure your commutes directly in `configuration.yaml`. For complete option specifications, units, cascading hierarchy, and annotated YAML examples, see:
+Configure commutes directly from the Home Assistant UI under **Settings -> Devices & Services -> Add Integration -> Commute Tracker** (or optionally via `configuration.yaml`). For complete option specifications, units, cascading hierarchy, and annotated YAML examples, see:
 
 - **[Lovelace Custom Card Guide](docs/lovelace-card.md)**: Installation, card YAML options, corridor schematics, and in-card details overlay.
 - **[Configuration Reference & Schema Guide](docs/configuration.md)**: Exhaustive reference of all Root, Commute, and Route options.

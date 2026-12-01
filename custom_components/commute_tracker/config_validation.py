@@ -93,13 +93,6 @@ def _normalise_commute(commute: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-TFL_PROVIDER_SCHEMA = vol.Schema(
-    {
-        vol.Optional(CONF_APP_ID): cv.string,
-        vol.Optional(CONF_APP_KEY): cv.string,
-    }
-)
-
 PROVIDER_ENTRY_SCHEMA = vol.Schema(
     {
         vol.Optional(CONF_APP_ID): cv.string,
@@ -111,7 +104,6 @@ PROVIDER_ENTRY_SCHEMA = vol.Schema(
 
 PROVIDERS_SCHEMA = vol.Schema(
     {
-        vol.Optional("tfl"): TFL_PROVIDER_SCHEMA,
         cv.slug: PROVIDER_ENTRY_SCHEMA,
     }
 )

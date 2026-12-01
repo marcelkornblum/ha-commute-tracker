@@ -118,11 +118,13 @@ UNKNOWN_LINE_STATUS = LineStatus()
 
 
 class TransitProvider(ABC):
-    """Abstract base class and Adaptor for all transit provider plugins."""
+    """Abstract base class for all transit provider plugins."""
 
     provider_id: ClassVar[str]
     supported_modes: ClassVar[set[TransitMode]]
     base_url: ClassVar[str] = ""
+    is_internal: ClassVar[bool] = False
+    credential_fields: ClassVar[tuple[str, ...]] = ()
 
     def __init__(
         self,
@@ -130,40 +132,26 @@ class TransitProvider(ABC):
         cache: DebouncedCache | None = None,
         **kwargs: Any,
     ) -> None:
-        """Initialise provider with optional HTTP session and cache.
-
-        :param session: Optional HTTP client session (e.g. aiohttp.ClientSession).
-        :param cache: Optional shared debounced cache.
-        :param kwargs: Additional provider-specific configuration.
-        """
+        """Initialise provider with optional HTTP session and cache."""
         self._session = session
         self._cache = cache or DebouncedCache()
         self._kwargs = kwargs
 
-    def get_default_headers(self) -> dict[str, str]:
-        """Return default HTTP headers for API requests.
+    def attach_session(self, session: Any) -> None:
+        """Attach a shared HTTP client session if one is not already configured."""
+        if session is not None and self._session is None:
+            self._session = session
 
-        :return: Dictionary of headers including User-Agent and Accept.
-        """
+    def get_default_headers(self) -> dict[str, str]:
+        """Return default HTTP headers for API requests."""
         return {
             "User-Agent": "HomeAssistant-CommuteTracker/1.0",
             "Accept": "application/json",
         }
 
     def get_default_params(self) -> dict[str, Any]:
-        """Return default query parameters to attach to API requests.
-
-        Inspects constructor kwargs for standard credential keys
-        (``app_id``, ``app_key``, ``api_key``, ``token``).
-
-        :return: Dictionary of query parameters.
-        """
-        params: dict[str, Any] = {}
-        for key in ("app_id", "app_key", "api_key", "token"):
-            val = self._kwargs.get(key)
-            if val is not None:
-                params[key] = val
-        return params
+        """Return default query parameters to attach to API requests."""
+        return {}
 
     async def async_fetch_json(
         self,
@@ -220,12 +208,22 @@ class TransitProvider(ABC):
         )
 
     def clean_stop_name(self, raw_name: str) -> str:
-        """Normalise verbose station names into clean display labels.
-
-        :param raw_name: Raw station name string from transit API.
-        :return: Cleaned stop name label.
-        """
+        """Normalise verbose station names into clean display labels."""
         return raw_name.strip()
+
+    def format_route_label(self, line: str, mode: TransitMode) -> str:
+        """Format a transit line identifier into a user-facing route label."""
+        return line
+
+    def parse_location_progress(
+        self,
+        departure: DeparturePrediction,
+        corridor_stops: list[str],
+        stop_names: dict[str, str],
+        at_stop_threshold_seconds: int = 45,
+    ) -> tuple[str, float] | None:
+        """Derive corridor location and progress from provider-specific text."""
+        return None
 
     @property
     def stop_code_guidance(self) -> str:
@@ -235,59 +233,8 @@ class TransitProvider(ABC):
     def adapt_line_status(
         self, raw_payload: Any, mode: TransitMode = TransitMode.BUS
     ) -> LineStatus:
-        """Adapt raw vendor status payload into normalised LineStatus.
-
-        Default implementation returns UNKNOWN_LINE_STATUS. Providers should
-        override this to map authority-specific disruption models.
-
-        :param raw_payload: Raw line status response from API.
-        :param mode: Transit mode.
-        :return: Normalised LineStatus instance.
-        """
+        """Adapt raw vendor status payload into normalised LineStatus."""
         return UNKNOWN_LINE_STATUS
-
-    def adapt_departures(
-        self,
-        raw_payload: Any,
-        target_stop: str,
-        line_id: str | None = None,
-    ) -> list[DeparturePrediction]:
-        """Adapt raw vendor arrival/departure payload into sorted DeparturePredictions.
-
-        :param raw_payload: Raw departures payload from API.
-        :param target_stop: Target boarding stop identifier.
-        :param line_id: Optional line identifier filter.
-        :return: Sorted list of DeparturePrediction instances.
-        :raises NotImplementedError: If not implemented by the provider.
-        """
-        raise NotImplementedError
-
-    def adapt_journey(
-        self,
-        raw_payload: Any,
-        origin: str,
-        destination: str,
-        reference_time_iso: str | None = None,
-    ) -> list[DeparturePrediction]:
-        """Adapt raw vendor journey/itinerary payload into sorted DeparturePredictions.
-
-        :param raw_payload: Raw journey results payload from API.
-        :param origin: Origin stop identifier.
-        :param destination: Destination stop identifier.
-        :param reference_time_iso: Optional reference snapshot timestamp.
-        :return: Ordered list of DeparturePrediction instances.
-        :raises NotImplementedError: If not implemented by the provider.
-        """
-        raise NotImplementedError
-
-    def adapt_stop_names(self, raw_payload: Any) -> dict[str, str]:
-        """Extract mapping of stop identifier to clean station name.
-
-        :param raw_payload: Raw arrivals payload from API.
-        :return: Mapping of stop ID to cleaned station name label.
-        :raises NotImplementedError: If not implemented by the provider.
-        """
-        raise NotImplementedError
 
     def build_route_telemetry(
         self,
@@ -298,12 +245,18 @@ class TransitProvider(ABC):
         stop_names: dict[str, str] | None = None,
         active_vehicle_id: str | None = None,
         stop_lead_seconds: dict[str, int] | None = None,
+        route_label: str | None = None,
     ) -> RouteTelemetry:
         """Assemble normalised RouteTelemetry domain model."""
         lead_vid = (
             active_vehicle_id
             if active_vehicle_id is not None
             else (departures[0].vehicle_id if departures else None)
+        )
+        resolved_label = (
+            route_label
+            if route_label is not None
+            else self.format_route_label(line=route.line, mode=route.mode)
         )
         return RouteTelemetry(
             route_id=route.route_id,
@@ -315,82 +268,17 @@ class TransitProvider(ABC):
             stop_lead_seconds=stop_lead_seconds or {},
             active_vehicle_id=lead_vid,
             line_status=line_status or UNKNOWN_LINE_STATUS,
+            route_label=resolved_label,
         )
 
-    async def async_fetch_line_arrivals(self, line_id: str, mode: TransitMode) -> Any:
-        """Fetch arrival predictions across an entire line (batch mode).
-
-        Override this hook if the transit authority API supports querying all
-        active arrivals along a route in a single call (e.g. TfL Line Arrivals).
-
-        :param line_id: Transit line identifier.
-        :param mode: Transit mode.
-        :return: Raw API payload.
-        :raises NotImplementedError: If not implemented by the provider.
-        """
-        raise NotImplementedError
-
-    async def async_fetch_stop_arrivals(
-        self,
-        stop_id: str,
-        line_id: str | None = None,
-        mode: TransitMode = TransitMode.BUS,
-    ) -> Any:
-        """Fetch arrival predictions for a specific stop/station.
-
-        Override this hook if the transit authority API is stop-centric
-        (e.g. SIRI StopMonitoring, GTFS-RT per stop, TfL StopPoint).
-
-        :param stop_id: Stop identifier or NaPTAN.
-        :param line_id: Optional line filter.
-        :param mode: Transit mode.
-        :return: Raw API payload.
-        :raises NotImplementedError: If not implemented by the provider.
-        """
-        raise NotImplementedError
-
-    async def async_fetch_journey(
-        self, origin: str, destination: str, mode: TransitMode
-    ) -> Any:
-        """Fetch point-to-point journey/itinerary plans.
-
-        Override this hook for scheduled rail or journey planner endpoints
-        (e.g. National Rail, Deutsche Bahn Hafas).
-
-        :param origin: Departure station code.
-        :param destination: Arrival station code.
-        :param mode: Transit mode.
-        :return: Raw API payload.
-        :raises NotImplementedError: If not implemented by the provider.
-        """
-        raise NotImplementedError
-
     async def async_fetch_line_status(self, line_id: str, mode: TransitMode) -> Any:
-        """Fetch raw operational line status from provider API.
-
-        Override this hook if the provider exposes an endpoint for line disruptions
-        or operational status (e.g. TfL Line Status).
-
-        :param line_id: Transit line identifier.
-        :param mode: Transit mode.
-        :return: Raw API payload.
-        :raises NotImplementedError: If not implemented by the provider.
-        """
+        """Fetch raw operational line status from provider API."""
         raise NotImplementedError
 
     async def async_get_line_status(
         self, line_id: str, mode: TransitMode
     ) -> LineStatus:
-        """Retrieve operational line status with debounced caching.
-
-        Calls ``async_fetch_line_status`` and adapts via ``adapt_line_status``.
-        If fetch fails, raises NotImplementedError, or returns None, defaults
-        to ``UNKNOWN_LINE_STATUS``.
-
-        :param line_id: Transit line identifier.
-        :param mode: Transit mode of the line.
-        :return: Normalised LineStatus instance.
-        """
+        """Retrieve operational line status with debounced caching."""
         cache_key = f"{self.provider_id}_status_{line_id}"
 
         async def _fetch() -> LineStatus:
@@ -413,12 +301,7 @@ class TransitProvider(ABC):
         return await self.async_cached_fetch(cache_key=cache_key, fetch_callable=_fetch)
 
     async def async_validate_line(self, line_id: str, mode: TransitMode) -> bool:
-        """Validate whether a line identifier is recognised by the provider.
-
-        :param line_id: Transit line identifier.
-        :param mode: Transit mode.
-        :return: True if valid, False otherwise.
-        """
+        """Validate whether a line identifier is recognised by the provider."""
         return True
 
     async def async_validate_stop(
@@ -427,51 +310,8 @@ class TransitProvider(ABC):
         stop_id_or_name: str,
         mode: TransitMode,
     ) -> tuple[bool, str | None, str | None]:
-        """Validate whether a stop is recognised along a line.
-
-        :param line_id: Transit line identifier.
-        :param stop_id_or_name: Stop identifier (e.g. NaPTAN) or stop name.
-        :param mode: Transit mode.
-        :return: Tuple of (is_valid, resolved_stop_id, resolved_station_name).
-        """
+        """Validate whether a stop is recognised along a line."""
         return True, stop_id_or_name, stop_id_or_name
-
-    async def async_fetch_route_sequence(
-        self, line_id: str, direction: str = "all"
-    ) -> Any:
-        """Fetch raw route sequence or station list for a line from provider API.
-
-        :param line_id: Transit line identifier.
-        :param direction: Transit direction string.
-        :return: Raw API payload.
-        :raises NotImplementedError: If not implemented by the provider.
-        """
-        raise NotImplementedError
-
-    async def async_fetch_timetable(
-        self, line_id: str, from_stop_id: str
-    ) -> dict[str, Any] | None:
-        """Fetch scheduled timetable for a line from an origin stop point.
-
-        :param line_id: Transit line identifier.
-        :param from_stop_id: Origin or terminal stop identifier.
-        :return: Vendor timetable JSON payload or None.
-        :raises NotImplementedError: If not implemented by the provider.
-        """
-        raise NotImplementedError
-
-    def parse_route_sequences(
-        self, sequence_payload: dict[str, Any] | list[Any]
-    ) -> list[list[CorridorStop]]:
-        """Parse provider sequence payload into normalised branches of CorridorStop.
-
-        Must be implemented by providers that support corridor sequence discovery.
-
-        :param sequence_payload: Vendor-specific route sequence API response.
-        :return: Normalised list of branch sequences containing CorridorStop objects.
-        :raises NotImplementedError: If not implemented by the provider.
-        """
-        raise NotImplementedError
 
     async def async_get_corridor_stops(
         self,
@@ -483,7 +323,7 @@ class TransitProvider(ABC):
         alighting_stop: str | None = None,
     ) -> list[CorridorStop]:
         """Discover and order upstream corridor stops leading to the boarding stop."""
-        raise NotImplementedError
+        return []
 
     async def async_get_corridor_lead_times(
         self,
@@ -509,15 +349,89 @@ class TransitProvider(ABC):
 
     @abstractmethod
     async def async_get_telemetry(self, route: RouteConfig) -> RouteTelemetry:
-        """Retrieve live telemetry and predictions for a configured route.
+        """Retrieve live telemetry and predictions for a configured route."""
 
-        :param route: Configured RouteConfig instance.
-        :return: RouteTelemetry instance.
-        """
+
+class HttpAdaptorMixin:
+    """Optional HTTP fetching and payload adaptation hooks for REST transit APIs."""
+
+    def adapt_departures(
+        self,
+        raw_payload: Any,
+        target_stop: str | None = None,
+        line_id: str | None = None,
+        **kwargs: Any,
+    ) -> list[DeparturePrediction]:
+        """Adapt raw vendor departures payload into sorted predictions."""
+        raise NotImplementedError
+
+    def adapt_journey(
+        self,
+        raw_payload: Any,
+        origin: str,
+        destination: str,
+        reference_time_iso: str | None = None,
+    ) -> list[DeparturePrediction]:
+        """Adapt raw vendor journey payload into sorted predictions."""
+        raise NotImplementedError
+
+    def adapt_stop_names(self, raw_payload: Any) -> dict[str, str]:
+        """Extract mapping of stop identifier to clean station name."""
+        raise NotImplementedError
+
+    async def async_fetch_line_arrivals(self, line_id: str, mode: TransitMode) -> Any:
+        """Fetch arrival predictions across an entire line."""
+        raise NotImplementedError
+
+    async def async_fetch_stop_arrivals(
+        self,
+        stop_id: str,
+        line_id: str | None = None,
+        mode: TransitMode = TransitMode.BUS,
+    ) -> Any:
+        """Fetch arrival predictions for a specific stop or station."""
+        raise NotImplementedError
+
+    async def async_fetch_journey(
+        self, origin: str, destination: str, mode: TransitMode
+    ) -> Any:
+        """Fetch point-to-point journey or itinerary plans."""
+        raise NotImplementedError
+
+    async def async_fetch_route_sequence(
+        self, line_id: str, direction: str = "all"
+    ) -> Any:
+        """Fetch raw route sequence or station list for a line."""
+        raise NotImplementedError
+
+    async def async_fetch_timetable(
+        self, line_id: str, from_stop_id: str
+    ) -> dict[str, Any] | None:
+        """Fetch scheduled timetable for a line from an origin stop point."""
+        raise NotImplementedError
+
+    def parse_route_sequences(
+        self, sequence_payload: dict[str, Any] | list[Any]
+    ) -> list[list[CorridorStop]]:
+        """Parse provider sequence payload into normalised branches of CorridorStop."""
+        raise NotImplementedError
 
 
 class ProviderValidationError(TypeError):
     """Raised when a transit provider class fails contract validation."""
+
+
+def _freeze_credential_value(value: Any) -> Any:
+    """Convert nested credential values into hashable structures for cache keys."""
+    if isinstance(value, dict):
+        return tuple(
+            sorted((str(k), _freeze_credential_value(v)) for k, v in value.items())
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_credential_value(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_credential_value(v) for v in value)
+    return value
 
 
 class TransitProviderRegistry:
@@ -528,16 +442,23 @@ class TransitProviderRegistry:
         cache: DebouncedCache | None = None,
         session: Any = None,
     ) -> None:
-        """Initialise registry with shared caching layer and optional HTTP session.
-
-        :param cache: Optional shared DebouncedCache instance.
-        :param session: Optional shared HTTP client session.
-        """
+        """Initialise registry with shared caching layer and optional HTTP session."""
         self._providers: dict[str, type[TransitProvider]] = {}
-        self._instances: dict[str, TransitProvider] = {}
+        self._instances: dict[
+            tuple[str, tuple[tuple[str, Any], ...]], TransitProvider
+        ] = {}
+        self._default_credentials: dict[str, dict[str, Any]] = {}
         self._cache = cache or DebouncedCache()
         self._session = session
         self._discovered: bool = False
+
+    def attach_session(self, session: Any) -> None:
+        """Attach a shared HTTP client session if one is not already configured."""
+        if session is None or self._session is not None:
+            return
+        self._session = session
+        for instance in self._instances.values():
+            instance.attach_session(session=session)
 
     @property
     def registered_provider_ids(self) -> set[str]:
@@ -547,7 +468,30 @@ class TransitProviderRegistry:
     @property
     def consumer_provider_ids(self) -> set[str]:
         """Return registered provider IDs suitable for consumer UI setup."""
-        return {pid for pid in self._providers if pid not in {"template", "mock"}}
+        return {
+            pid
+            for pid, provider_cls in self._providers.items()
+            if not provider_cls.is_internal
+        }
+
+    @property
+    def consumer_credential_fields(self) -> tuple[str, ...]:
+        """Return deduplicated credential field names across consumer providers."""
+        seen: list[str] = []
+        for pid in sorted(self.consumer_provider_ids):
+            for field_name in self._providers[pid].credential_fields:
+                if field_name not in seen:
+                    seen.append(field_name)
+        return tuple(seen)
+
+    @property
+    def all_credential_fields(self) -> set[str]:
+        """Return all declared credential field names across registered providers."""
+        return {
+            field_name
+            for provider_cls in self._providers.values()
+            for field_name in provider_cls.credential_fields
+        }
 
     @classmethod
     def validate_provider(cls, provider_cls: type[Any]) -> None:
@@ -650,26 +594,60 @@ class TransitProviderRegistry:
         self._providers[provider_cls.provider_id] = provider_cls
         return provider_cls
 
-    def get_provider(self, provider_id: str, **kwargs: Any) -> TransitProvider:
-        """Retrieve or instantiate a provider by identifier.
-
-        :param provider_id: Identifier of the provider (e.g. 'tfl').
-        :param kwargs: Additional arguments passed to provider constructor.
-        :return: Initialised TransitProvider instance.
-        """
+    def configure_provider(
+        self, provider_id: str, **credentials: Any
+    ) -> TransitProvider:
+        """Commit default credentials for a provider and return its instance."""
         if provider_id not in self._providers:
             raise KeyError(f"Unknown transit provider: {provider_id}")
 
-        if provider_id not in self._instances:
-            provider_cls = self._providers[provider_id]
-            init_kwargs = dict(kwargs)
-            if "session" not in init_kwargs and self._session is not None:
-                init_kwargs["session"] = self._session
-            self._instances[provider_id] = provider_cls(
-                cache=self._cache, **init_kwargs
-            )
+        cred_kwargs = {
+            key: value
+            for key, value in credentials.items()
+            if key != "session" and value is not None
+        }
+        self._default_credentials[provider_id] = dict(cred_kwargs)
+        return self.get_provider(provider_id=provider_id, **cred_kwargs)
 
-        return self._instances[provider_id]
+    def get_provider(self, provider_id: str, **kwargs: Any) -> TransitProvider:
+        """Retrieve or instantiate a provider keyed by identifier and credentials."""
+        if provider_id not in self._providers:
+            raise KeyError(f"Unknown transit provider: {provider_id}")
+
+        explicit_session = kwargs.get("session")
+        cred_kwargs = {
+            key: value
+            for key, value in kwargs.items()
+            if key != "session" and value is not None
+        }
+        effective_creds = (
+            cred_kwargs
+            if cred_kwargs
+            else self._default_credentials.get(provider_id, {})
+        )
+
+        fingerprint = tuple(
+            sorted(
+                (key, _freeze_credential_value(value))
+                for key, value in effective_creds.items()
+            )
+        )
+        cache_key = (provider_id, fingerprint)
+
+        if cache_key not in self._instances or explicit_session is not None:
+            provider_cls = self._providers[provider_id]
+            init_kwargs: dict[str, Any] = dict(effective_creds)
+            resolved_session = (
+                explicit_session if explicit_session is not None else self._session
+            )
+            if resolved_session is not None:
+                init_kwargs["session"] = resolved_session
+            instance = provider_cls(cache=self._cache, **init_kwargs)
+            if explicit_session is None:
+                self._instances[cache_key] = instance
+            return instance
+
+        return self._instances[cache_key]
 
     def discover_providers(self, force: bool = False) -> None:
         """Dynamically discover and register providers located in this package.

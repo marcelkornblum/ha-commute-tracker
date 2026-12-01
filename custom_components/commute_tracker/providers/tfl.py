@@ -22,6 +22,7 @@ from custom_components.commute_tracker.models import (
 )
 from custom_components.commute_tracker.providers.base import (
     UNKNOWN_LINE_STATUS,
+    HttpAdaptorMixin,
     TransitProvider,
 )
 
@@ -118,11 +119,12 @@ def _sanitise_monotonic_leads(
     return cleaned
 
 
-class TfLTransitProvider(TransitProvider):
+class TfLTransitProvider(TransitProvider, HttpAdaptorMixin):
     """Transit provider for TfL Unified API using the Adaptor pattern."""
 
     provider_id: ClassVar[str] = "tfl"
     base_url: ClassVar[str] = TFL_API_BASE_URL
+    credential_fields: ClassVar[tuple[str, ...]] = ("app_id", "app_key")
     supported_modes: ClassVar[set[TransitMode]] = {
         TransitMode.BUS,
         TransitMode.TRAIN,
@@ -130,13 +132,63 @@ class TfLTransitProvider(TransitProvider):
         TransitMode.TRAM,
     }
 
+    def get_default_params(self) -> dict[str, Any]:
+        """Return TfL query authentication parameters when configured."""
+        params: dict[str, Any] = {}
+        for key in self.credential_fields:
+            val = self._kwargs.get(key)
+            if val is not None and str(val).strip():
+                params[key] = val
+        return params
+
     def clean_stop_name(self, raw_name: str) -> str:
         """Normalise verbose TfL station names into clean concise display labels."""
         return clean_stop_name(raw_name=raw_name)
 
-    def _clean_station_name(self, raw_name: str) -> str:
-        """Normalise verbose TfL station names into clean concise display labels."""
-        return self.clean_stop_name(raw_name=raw_name)
+    def format_route_label(self, line: str, mode: TransitMode) -> str:
+        """Preserve numeric bus identifiers and title-case named TfL lines."""
+        if mode == TransitMode.BUS:
+            return line
+        return line.title()
+
+    def parse_location_progress(
+        self,
+        departure: DeparturePrediction,
+        corridor_stops: list[str],
+        stop_names: dict[str, str],
+        at_stop_threshold_seconds: int = 45,
+    ) -> tuple[str, float] | None:
+        """Parse TfL currentLocation text into corridor label and progress."""
+        if not departure.location:
+            return None
+        loc = departure.location
+        if not corridor_stops:
+            return loc, 0.0
+
+        loc_lower = loc.lower()
+        matching_indices = [
+            idx
+            for idx, sid in enumerate(corridor_stops)
+            if (stop_names.get(sid) or sid).strip().lower() in loc_lower
+        ]
+        has_live_keyword = any(
+            kw in loc_lower
+            for kw in ("at ", "approaching", "arriving", "left ", "between")
+        )
+        is_static_target_only = (
+            len(corridor_stops) > 1
+            and matching_indices == [len(corridor_stops) - 1]
+            and departure.seconds_to_arrival > at_stop_threshold_seconds
+            and not has_live_keyword
+        )
+        if is_static_target_only:
+            return None
+        if matching_indices:
+            max_idx = max(matching_indices)
+            if "between" in loc_lower:
+                return loc, max(0.0, float(max_idx) - 0.5)
+            return loc, float(matching_indices[0])
+        return loc, 0.0
 
     @property
     def stop_code_guidance(self) -> str:
@@ -203,6 +255,7 @@ class TfLTransitProvider(TransitProvider):
         line_id: str | None = None,
         boarding_stop: str | None = None,
         alighting_stop: str | None = None,
+        **kwargs: Any,
     ) -> list[DeparturePrediction]:
         """Adapt TfL bus, tube, or tram arrival predictions targeting a specific stop.
 
@@ -225,7 +278,7 @@ class TfLTransitProvider(TransitProvider):
 
         alighting_lookup: dict[str, int] = {}
         if alighting_stop:
-            clean_alight = self._clean_station_name(raw_name=alighting_stop).lower()
+            clean_alight = self.clean_stop_name(raw_name=alighting_stop).lower()
             for item in raw_payload:
                 if not isinstance(item, dict):
                     continue
@@ -239,21 +292,21 @@ class TfLTransitProvider(TransitProvider):
                     continue
 
                 item_naptan = item.get("naptanId")
-                item_station = self._clean_station_name(
+                item_station = self.clean_stop_name(
                     raw_name=str(item.get("stationName", ""))
                 ).lower()
                 if item_naptan == alighting_stop or item_station == clean_alight:
                     if v_id not in alighting_lookup or tts_val < alighting_lookup[v_id]:
                         alighting_lookup[v_id] = tts_val
 
-        clean_target = self._clean_station_name(raw_name=effective_target).lower()
+        clean_target = self.clean_stop_name(raw_name=effective_target).lower()
         predictions: list[DeparturePrediction] = []
 
         for item in raw_payload:
             if not isinstance(item, dict):
                 continue
             naptan = item.get("naptanId")
-            item_station = self._clean_station_name(
+            item_station = self.clean_stop_name(
                 raw_name=str(item.get("stationName", ""))
             ).lower()
             if naptan != effective_target and item_station != clean_target:
@@ -500,10 +553,6 @@ class TfLTransitProvider(TransitProvider):
         mode: TransitMode,
     ) -> tuple[bool, str | None, str | None]:
         """Validate whether a stop is recognised along a line in TfL."""
-        from custom_components.commute_tracker.corridor import (
-            slice_upstream_corridor,
-        )
-
         try:
             seq_data = await self.async_fetch_route_sequence(
                 line_id=line_id, direction="all"

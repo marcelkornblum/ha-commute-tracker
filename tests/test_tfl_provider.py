@@ -11,6 +11,7 @@ import pytest
 
 from custom_components.commute_tracker.corridor import filter_approaching_departures
 from custom_components.commute_tracker.models import (
+    DeparturePrediction,
     RouteConfig,
     TransitMode,
 )
@@ -1104,3 +1105,63 @@ async def test_tfl_corridor_lead_times_cache_key_respects_intermediate_stops() -
         boarding_stop="STOP_C",
     )
     assert three_stop_leads == {"STOP_A": 480, "STOP_B": 300, "STOP_C": 0}
+
+
+def test_tfl_default_params_and_route_label_formatting() -> None:
+    provider = TfLTransitProvider(
+        app_id="my-id",
+        app_key="my-key",
+        api_key="ignored",
+        token="ignored",
+    )
+    assert provider.get_default_params() == {"app_id": "my-id", "app_key": "my-key"}
+    assert provider.format_route_label(line="73", mode=TransitMode.BUS) == "73"
+    assert (
+        provider.format_route_label(line="victoria", mode=TransitMode.TUBE)
+        == "Victoria"
+    )
+
+
+def test_tfl_parse_location_progress_keywords_and_static_target() -> None:
+    provider = TfLTransitProvider()
+    corridor = ["STOP_A", "STOP_B", "STOP_C"]
+    names = {"STOP_A": "Bank", "STOP_B": "Holborn", "STOP_C": "Tottenham Court Road"}
+
+    dep_at = DeparturePrediction(
+        vehicle_id="001",
+        destination="Ealing",
+        seconds_to_arrival=180,
+        location="At Holborn",
+    )
+    assert provider.parse_location_progress(
+        departure=dep_at,
+        corridor_stops=corridor,
+        stop_names=names,
+    ) == ("At Holborn", 1.0)
+
+    dep_between = DeparturePrediction(
+        vehicle_id="002",
+        destination="Ealing",
+        seconds_to_arrival=120,
+        location="Between Holborn and Tottenham Court Road",
+    )
+    assert provider.parse_location_progress(
+        departure=dep_between,
+        corridor_stops=corridor,
+        stop_names=names,
+    ) == ("Between Holborn and Tottenham Court Road", 1.5)
+
+    dep_static_target = DeparturePrediction(
+        vehicle_id="",
+        destination="London Bridge",
+        seconds_to_arrival=900,
+        location="Tottenham Court Road",
+    )
+    assert (
+        provider.parse_location_progress(
+            departure=dep_static_target,
+            corridor_stops=corridor,
+            stop_names=names,
+        )
+        is None
+    )

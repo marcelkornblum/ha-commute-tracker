@@ -116,6 +116,14 @@ class CommuteFlowHandlerMixin(config_entries.ConfigEntryBaseFlow):
             domain_data["registry"] = registry
         return registry
 
+    async def _async_get_provider(self, provider_id: str) -> TransitProvider:
+        """Retrieve provider instance using flow-scoped credentials when present."""
+        registry = await self._async_get_registry()
+        creds = self._providers_config.get(provider_id, {})
+        if isinstance(creds, dict) and creds:
+            return registry.get_provider(provider_id=provider_id, **creds)
+        return registry.get_provider(provider_id=provider_id)
+
     def _build_commute_schema(
         self, defaults: dict[str, Any] | None = None
     ) -> vol.Schema:
@@ -236,9 +244,11 @@ class CommuteFlowHandlerMixin(config_entries.ConfigEntryBaseFlow):
         """Screen 3: Configure route details and walk timings."""
         errors: dict[str, str] = {}
         registry = await self._async_get_registry()
-        consumer_ids = sorted(list(registry.consumer_provider_ids))
+        consumer_ids = sorted(registry.consumer_provider_ids)
         if not consumer_ids:
-            consumer_ids = [DEFAULT_PROVIDER]
+            consumer_ids = sorted(registry.registered_provider_ids) or [
+                DEFAULT_PROVIDER
+            ]
 
         default_provider = (
             DEFAULT_PROVIDER if DEFAULT_PROVIDER in consumer_ids else consumer_ids[0]
@@ -257,19 +267,19 @@ class CommuteFlowHandlerMixin(config_entries.ConfigEntryBaseFlow):
             if alighting_stop:
                 alighting_stop = str(alighting_stop).strip()
 
-            app_id = flat.get("app_id")
-            app_key = flat.get("app_key")
+            base_provider = registry.get_provider(provider_id=provider_id)
             provider_kwargs: dict[str, Any] = {}
-            if app_id or app_key:
-                cred_dict = self._providers_config.setdefault(provider_id, {})
-                if app_id:
-                    cred_dict["app_id"] = app_id
-                    provider_kwargs["app_id"] = app_id
-                if app_key:
-                    cred_dict["app_key"] = app_key
-                    provider_kwargs["app_key"] = app_key
+            for cred_field in base_provider.credential_fields:
+                cred_val = flat.get(cred_field)
+                if cred_val:
+                    cred_dict = self._providers_config.setdefault(provider_id, {})
+                    cred_dict[cred_field] = cred_val
+                    provider_kwargs[cred_field] = cred_val
 
             validate_grace_inputs(flat=flat, errors=errors)
+
+            if mode not in base_provider.supported_modes:
+                errors["mode"] = "unsupported_mode"
 
             skip_remote_discovery = (
                 self._editing_route_index is not None
@@ -281,7 +291,7 @@ class CommuteFlowHandlerMixin(config_entries.ConfigEntryBaseFlow):
                     line=line,
                     boarding_stop=boarding_stop,
                     alighting_stop=alighting_stop,
-                    has_credentials=bool(app_id or app_key),
+                    has_credentials=bool(provider_kwargs),
                 )
             )
             resolved_stop_id: str | None = None
@@ -295,7 +305,7 @@ class CommuteFlowHandlerMixin(config_entries.ConfigEntryBaseFlow):
                         provider_id=provider_id, **provider_kwargs
                     )
                 except Exception:
-                    provider_instance = registry.get_provider(provider_id=provider_id)
+                    provider_instance = base_provider
 
                 is_line_valid = await provider_instance.async_validate_line(
                     line_id=line, mode=mode
@@ -456,6 +466,25 @@ class CommuteFlowHandlerMixin(config_entries.ConfigEntryBaseFlow):
 
         guidance = provider_instance.stop_code_guidance
 
+        supported_modes_union: set[TransitMode] = set()
+        for cid in consumer_ids:
+            if cid in registry.registered_provider_ids:
+                supported_modes_union.update(
+                    registry.get_provider(provider_id=cid).supported_modes
+                )
+        mode_options = [
+            m.value
+            for m in TransitMode
+            if not supported_modes_union or m in supported_modes_union
+        ]
+        default_mode = d.get("mode")
+        if default_mode not in mode_options:
+            default_mode = (
+                TransitMode.BUS.value
+                if TransitMode.BUS.value in mode_options
+                else mode_options[0]
+            )
+
         service_dict: dict[Any, Any] = {
             vol.Required(
                 "provider", default=d.get("provider", default_provider)
@@ -464,11 +493,9 @@ class CommuteFlowHandlerMixin(config_entries.ConfigEntryBaseFlow):
                     options=consumer_ids,
                 )
             ),
-            vol.Required(
-                "mode", default=d.get("mode", TransitMode.BUS.value)
-            ): selector.SelectSelector(
+            vol.Required("mode", default=default_mode): selector.SelectSelector(
                 selector.SelectSelectorConfig(
-                    options=[m.value for m in TransitMode],
+                    options=mode_options,
                     translation_key="mode",
                 )
             ),
@@ -515,8 +542,8 @@ class CommuteFlowHandlerMixin(config_entries.ConfigEntryBaseFlow):
         else:
             service_dict[vol.Optional("destination")] = cv.string
 
-        service_dict[vol.Optional("app_id")] = cv.string
-        service_dict[vol.Optional("app_key")] = cv.string
+        for cred_field in registry.consumer_credential_fields:
+            service_dict[vol.Optional(cred_field)] = cv.string
 
         boarding_dict: dict[Any, Any] = {}
         if d.get("boarding_stop"):
@@ -671,11 +698,10 @@ class CommuteFlowHandlerMixin(config_entries.ConfigEntryBaseFlow):
             self._boarding_stop_candidates = []
             self._alighting_stop_candidates = []
 
-            registry = await self._async_get_registry()
             provider_id = str(
                 self._pending_route.get(CONF_PROVIDER, DEFAULT_PROVIDER)
             ).strip()
-            provider_instance = registry.get_provider(provider_id=provider_id)
+            provider_instance = await self._async_get_provider(provider_id=provider_id)
             return await self._async_resolve_route_corridor(
                 route_dict=self._pending_route,
                 provider_instance=provider_instance,
@@ -733,11 +759,12 @@ class CommuteFlowHandlerMixin(config_entries.ConfigEntryBaseFlow):
                     )
                     route_mode_raw = self._pending_route.get(CONF_MODE)
                     route_mode = TransitMode(route_mode_raw) if route_mode_raw else None
-                    registry = await self._async_get_registry()
                     provider_id = str(
                         self._pending_route.get(CONF_PROVIDER, DEFAULT_PROVIDER)
                     ).strip()
-                    provider_instance = registry.get_provider(provider_id=provider_id)
+                    provider_instance = await self._async_get_provider(
+                        provider_id=provider_id
+                    )
                     search_results = await asyncio.gather(
                         *(
                             provider_instance.async_search_stops(
@@ -933,9 +960,12 @@ class CommuteFlowHandlerMixin(config_entries.ConfigEntryBaseFlow):
             if missing_name_sids or (
                 missing_lead and self._pending_route.get(CONF_LINE)
             ):
-                registry = await self._async_get_registry()
-                provider_id = self._pending_route.get(CONF_PROVIDER, DEFAULT_PROVIDER)
-                provider_instance = registry.get_provider(provider_id=provider_id)
+                provider_id = str(
+                    self._pending_route.get(CONF_PROVIDER, DEFAULT_PROVIDER)
+                ).strip()
+                provider_instance = await self._async_get_provider(
+                    provider_id=provider_id
+                )
 
                 if missing_name_sids:
                     try:
@@ -1385,7 +1415,7 @@ class CommuteTrackerOptionsFlow(CommuteFlowHandlerMixin, config_entries.OptionsF
             preview_cfg = CommuteConfig.from_dict(data=preview_data)
             route_cfg = preview_cfg.routes[0]
             registry = await self._async_get_registry()
-            provider = registry.get_provider(provider_id=route_cfg.provider)
+            provider = await self._async_get_provider(provider_id=route_cfg.provider)
             telemetry = await provider.async_get_telemetry(route=route_cfg)
             engine = CommuteEngine(
                 config=preview_cfg,
@@ -1431,8 +1461,9 @@ class CommuteTrackerOptionsFlow(CommuteFlowHandlerMixin, config_entries.OptionsF
         discovered: list[CorridorStop] = []
         if line and boarding_stop:
             try:
-                registry = await self._async_get_registry()
-                provider_instance = registry.get_provider(provider_id=provider_id)
+                provider_instance = await self._async_get_provider(
+                    provider_id=provider_id
+                )
                 discovered = await provider_instance.async_get_corridor_stops(
                     line_id=line,
                     boarding_stop=boarding_stop,
