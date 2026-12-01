@@ -5,6 +5,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
+import voluptuous as vol
 import yaml  # type: ignore[import-untyped]
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
@@ -79,9 +80,12 @@ async def _setup_entry(
     *,
     commute_id: str = "kolya_school",
     name: str = "Kolya School",
+    person_entity: str = "person.kolya",
+    person_name: str = "Kolya",
+    destination: str = "School",
     active_state: str = "off",
 ) -> MockConfigEntry:
-    hass.states.async_set("person.kolya", "home", {"friendly_name": "Kolya"})
+    hass.states.async_set(person_entity, "home", {"friendly_name": person_name})
     hass.states.async_set(f"binary_sensor.{commute_id}_active", active_state)
 
     entry = MockConfigEntry(
@@ -91,8 +95,8 @@ async def _setup_entry(
         data={
             "id": commute_id,
             "name": name,
-            "person": "person.kolya",
-            "destination": "School",
+            "person": person_entity,
+            "destination": destination,
             "target_destination_time": "08:50",
             "active_sensor": f"binary_sensor.{commute_id}_active",
             "routes": [
@@ -166,7 +170,7 @@ async def test_get_status_service_returns_deduplicated_commutes_and_filters(
     assert len(by_entity["commutes"]) == 1
     assert by_entity["commutes"][0]["commute_id"] == "kolya_school"
 
-    with pytest.raises(ServiceValidationError):
+    with pytest.raises(ServiceValidationError, match="kolya_school"):
         await hass.services.async_call(
             DOMAIN,
             "get_status",
@@ -241,26 +245,61 @@ async def test_llm_api_registered_invokable_and_unregistered_on_unload(
         device_id=None,
     )
     api_instance = await llm.async_get_api(hass, DOMAIN, llm_context)
-    assert [tool.name for tool in api_instance.tools] == ["get_commute_status"]
-    tool = api_instance.tools[0]
+    assert [tool.name for tool in api_instance.tools] == [
+        "get_commute_status",
+        "list_commutes",
+    ]
+    assert "kolya_school" in api_instance.api_prompt
+    assert "Kolya School" in api_instance.api_prompt
+    assert "prefilled" in api_instance.api_prompt
+
+    get_status_tool = api_instance.tools[0]
+    list_commutes_tool = api_instance.tools[1]
+    param_keys = {str(key) for key in get_status_tool.parameters.schema}
+    assert "commute_id" not in param_keys
+    assert "force_refresh" in param_keys
 
     result = cast(
         dict[str, Any],
-        await tool.async_call(
+        await get_status_tool.async_call(
             hass,
             llm.ToolInput(
                 tool_name="get_commute_status",
-                tool_args={"commute_id": "kolya_school", "force_refresh": True},
+                tool_args=get_status_tool.parameters({"force_refresh": True}),
             ),
             llm_context,
         ),
     )
+    assert len(result["commutes"]) == 1
     assert result["commutes"][0]["commute_id"] == "kolya_school"
     assert result["commutes"][0]["recommended"]["route_label"] == "Southern"
 
+    listed = cast(
+        dict[str, Any],
+        await list_commutes_tool.async_call(
+            hass,
+            llm.ToolInput(
+                tool_name="list_commutes",
+                tool_args=list_commutes_tool.parameters({}),
+            ),
+            llm_context,
+        ),
+    )
+    assert listed == {
+        "commutes": [
+            {
+                "commute_id": "kolya_school",
+                "commute_title": "Kolya School",
+                "person_name": "Kolya",
+                "destination": "School",
+                "is_active": False,
+            }
+        ]
+    }
+
     err_result = cast(
         dict[str, Any],
-        await tool.async_call(
+        await get_status_tool.async_call(
             hass,
             llm.ToolInput(
                 tool_name="get_commute_status",
@@ -269,11 +308,135 @@ async def test_llm_api_registered_invokable_and_unregistered_on_unload(
             llm_context,
         ),
     )
-    assert "error" in err_result
+    assert "kolya_school" in err_result["error"]
+    assert err_result["available_commutes"] == listed["commutes"]
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
     assert DOMAIN not in {api.id for api in llm.async_get_apis(hass)}
+
+
+@pytest.mark.asyncio
+async def test_llm_api_multi_commute_exposes_directory_enum_and_list_tool(
+    hass: HomeAssistant,
+) -> None:
+    school_entry = await _setup_entry(
+        hass=hass,
+        commute_id="kolya_school",
+        name="Kolya School",
+        person_entity="person.kolya",
+        person_name="Kolya",
+        destination="School",
+        active_state="off",
+    )
+    work_entry = await _setup_entry(
+        hass=hass,
+        commute_id="marcel_work",
+        name="Marcel Work",
+        person_entity="person.marcel",
+        person_name="Marcel",
+        destination="Office",
+        active_state="off",
+    )
+
+    school_coord = hass.data[DOMAIN]["coordinators"][school_entry.entry_id]
+    work_coord = hass.data[DOMAIN]["coordinators"][work_entry.entry_id]
+    school_coord.engine.async_evaluate_commute = AsyncMock(
+        return_value=_sample_active_state(commute_id="kolya_school")
+    )
+    work_coord.engine.async_evaluate_commute = AsyncMock(
+        return_value=_sample_active_state(commute_id="marcel_work")
+    )
+
+    hass.states.async_set("binary_sensor.marcel_work_active", "on")
+    await hass.async_block_till_done()
+
+    llm_context = llm.LLMContext(
+        platform="test",
+        context=None,
+        language="en",
+        assistant="conversation",
+        device_id=None,
+    )
+    api_instance = await llm.async_get_api(hass, DOMAIN, llm_context)
+    assert "kolya_school" in api_instance.api_prompt
+    assert "marcel_work" in api_instance.api_prompt
+    assert "ask the user" in api_instance.api_prompt
+
+    get_status_tool = api_instance.tools[0]
+    list_commutes_tool = api_instance.tools[1]
+    validated = get_status_tool.parameters({"commute_id": "marcel_work"})
+    assert validated["commute_id"] == "marcel_work"
+    with pytest.raises(vol.Invalid):
+        get_status_tool.parameters({"commute_id": "unknown_commute"})
+
+    filtered = cast(
+        dict[str, Any],
+        await get_status_tool.async_call(
+            hass,
+            llm.ToolInput(
+                tool_name="get_commute_status",
+                tool_args=get_status_tool.parameters(
+                    {"commute_id": "marcel_work", "force_refresh": True}
+                ),
+            ),
+            llm_context,
+        ),
+    )
+    assert [item["commute_id"] for item in filtered["commutes"]] == ["marcel_work"]
+
+    all_commutes = cast(
+        dict[str, Any],
+        await get_status_tool.async_call(
+            hass,
+            llm.ToolInput(
+                tool_name="get_commute_status",
+                tool_args=get_status_tool.parameters({}),
+            ),
+            llm_context,
+        ),
+    )
+    assert {item["commute_id"] for item in all_commutes["commutes"]} == {
+        "kolya_school",
+        "marcel_work",
+    }
+
+    listed = cast(
+        dict[str, Any],
+        await list_commutes_tool.async_call(
+            hass,
+            llm.ToolInput(
+                tool_name="list_commutes",
+                tool_args=list_commutes_tool.parameters({}),
+            ),
+            llm_context,
+        ),
+    )
+    by_id = {item["commute_id"]: item for item in listed["commutes"]}
+    assert by_id["kolya_school"]["is_active"] is False
+    assert by_id["marcel_work"]["is_active"] is True
+    assert by_id["marcel_work"]["destination"] == "Office"
+
+    err_result = cast(
+        dict[str, Any],
+        await get_status_tool.async_call(
+            hass,
+            llm.ToolInput(
+                tool_name="get_commute_status",
+                tool_args={"commute_id": "guess"},
+            ),
+            llm_context,
+        ),
+    )
+    assert "error" in err_result
+    assert {item["commute_id"] for item in err_result["available_commutes"]} == {
+        "kolya_school",
+        "marcel_work",
+    }
+
+    assert await hass.config_entries.async_unload(school_entry.entry_id)
+    assert await hass.config_entries.async_unload(work_entry.entry_id)
+    await hass.async_block_till_done()
 
 
 def test_services_yaml_documents_get_status() -> None:
